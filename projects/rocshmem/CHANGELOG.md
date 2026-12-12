@@ -11,6 +11,11 @@
   The reduce wrappers previously took an `int team` that had to be `0`. The explicit
   `rocshmem_ctx_*` wrappers and the C++ API in `rocshmem.hpp` are unchanged.
 
+### Fixed
+* Reverse offload backend: the CPU proxy now reads a queue element only after it has seen the
+  element's valid flag, and publishes the read index after clearing that flag. On CPUs with weak
+  memory ordering it could act on stale command fields or lose a command and hang.
+
 ## rocSHMEM 3.9.0 for ROCm 10.3
 
 ### Fixed
