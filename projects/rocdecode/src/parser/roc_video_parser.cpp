@@ -133,6 +133,38 @@ void RocVideoParser::NotifyEndOfStream() {
     FunctionExitLog(g_rocdec_logger);
 }
 
+// Returns the offset of the first start code (00 00 01) that begins at or after from, or size if
+// there is none. GetNalUnit calls this over every byte of the picture data, slice data included,
+// where 0x01 bytes are rare: memchr finds each 0x01, and only there are the two bytes before it
+// checked. Data dense in 0x01 bytes would then cost a memchr call per byte, so after each 0x01 the
+// search steps through the next kStartCodeStepWindow bytes itself before calling memchr again.
+// Each step skips the positions the byte it reads rules out as the 0x01 of a start code.
+static size_t FindStartCode(const uint8_t *buf, size_t from, size_t size) {
+    constexpr size_t kStartCodeStepWindow = 64;
+    size_t i = from + 2;  // where the 0x01 of a start code beginning at i - 2 would be
+    while (i < size) {
+        const uint8_t *one = static_cast<const uint8_t *>(memchr(buf + i, 0x01, size - i));
+        if (one == nullptr) {
+            break;
+        }
+        i = static_cast<size_t>(one - buf);
+        const size_t stop = size - i > kStartCodeStepWindow ? i + kStartCodeStepWindow : size;
+        while (i < stop) {
+            if (buf[i] > 0x01) {
+                i += 3;  // no start code has its 0x01 at i, i + 1 or i + 2
+            } else if (buf[i] == 0x01) {
+                if (buf[i - 1] == 0 && buf[i - 2] == 0) {
+                    return i - 2;
+                }
+                i += 3;  // i + 1 and i + 2 would need a zero at i
+            } else {
+                i += buf[i - 1] != 0 ? 2 : 1;  // i + 1 needs zeros at i - 1 and i
+            }
+        }
+    }
+    return size;
+}
+
 ParserResult RocVideoParser::GetNalUnit() {
     bool start_code_found = false;
 
@@ -149,26 +181,28 @@ ParserResult RocVideoParser::GetNalUnit() {
     }
 
     // Search for the next start code
-    while (curr_byte_offset_ < pic_data_size_ - 2) {
-        if (pic_data_buffer_ptr_[curr_byte_offset_] == 0 && pic_data_buffer_ptr_[curr_byte_offset_ + 1] == 0 && pic_data_buffer_ptr_[curr_byte_offset_ + 2] == 0x01) {
-            curr_start_code_offset_ = next_start_code_offset_;  // save the current start code offset
-
-            start_code_found = true;
-            start_code_num_++;
-            next_start_code_offset_ = curr_byte_offset_;
-            // Move the pointer 3 bytes forward
-            curr_byte_offset_ += 3;
-
-            // For the very first NAL unit, search for the next start code (or reach the end of frame)
-            if (start_code_num_ == 1 ) {
-                start_code_found = false;
-                curr_start_code_offset_ = next_start_code_offset_;
-                continue;
-            } else {
-                break;
-            }
+    const uint32_t scan_end = pic_data_size_ - 2;
+    while (curr_byte_offset_ < scan_end) {
+        size_t start_code_offset = FindStartCode(pic_data_buffer_ptr_, curr_byte_offset_, pic_data_size_);
+        if (start_code_offset == pic_data_size_) {
+            curr_byte_offset_ = scan_end;  // where a byte by byte search ends
+            break;
         }
-        curr_byte_offset_++;
+        curr_start_code_offset_ = next_start_code_offset_;  // save the current start code offset
+
+        start_code_found = true;
+        start_code_num_++;
+        next_start_code_offset_ = static_cast<uint32_t>(start_code_offset);
+        // Move the pointer past the start code
+        curr_byte_offset_ = next_start_code_offset_ + 3;
+
+        // For the very first NAL unit, search for the next start code (or reach the end of frame)
+        if (start_code_num_ == 1 ) {
+            start_code_found = false;
+            curr_start_code_offset_ = next_start_code_offset_;
+        } else {
+            break;
+        }
     }
     if (start_code_num_ == 0) {
         // No NAL unit in the frame data
