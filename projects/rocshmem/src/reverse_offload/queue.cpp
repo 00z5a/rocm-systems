@@ -41,12 +41,15 @@ uint64_t Queue::get_read_index(uint64_t queue_index) {
 }
 
 void Queue::increment_read_index(uint64_t queue_index) {
-  descriptor(queue_index)->read_index++;
+  auto* desc{descriptor(queue_index)};
+  // The GPU reuses a slot once read_index passes it, so the CPU's write of
+  // valid = 0 must be visible first.
+  __atomic_store_n(&desc->read_index, desc->read_index + 1, __ATOMIC_RELEASE);
 }
 
 bool Queue::process(uint64_t queue_index, MPITransport* transport) {
   auto next_elem{next_element(queue_index)};
-  if (next_elem->notify_cpu.valid) {
+  if (next_elem) {
     transport->insertRequest(next_elem, queue_index);
     auto queues{queue_proxy_.get()};
     queues[queue_index][get_read_index(queue_index)].notify_cpu.valid = 0;
@@ -57,17 +60,21 @@ bool Queue::process(uint64_t queue_index, MPITransport* transport) {
 }
 
 queue_element* Queue::next_element(uint64_t queue_index) {
-  queue_element* next_elem{nullptr};
+  auto queues{queue_proxy_.get()};
+  auto* slot{&queues[queue_index][get_read_index(queue_index)]};
   if (!envvar::ro::net_cpu_queue) {
     hdp_proxy_.get()->hdp_flush();
-    copy_element_to_cache(queue_index);
-    next_elem = queue_element_cache_proxy_.get();
-  } else {
-    auto queues{queue_proxy_.get()};
-    auto read_slot{get_read_index(queue_index)};
-    next_elem = &queues[queue_index][read_slot];
   }
-  return next_elem;
+  // The GPU sets valid last, after a __threadfence(). Acquire keeps the CPU
+  // from reading the rest of the element before it has seen valid.
+  if (!__atomic_load_n(&slot->notify_cpu.valid, __ATOMIC_ACQUIRE)) {
+    return nullptr;
+  }
+  if (!envvar::ro::net_cpu_queue) {
+    copy_element_to_cache(queue_index);
+    return queue_element_cache_proxy_.get();
+  }
+  return slot;
 }
 
 void Queue::copy_element_to_cache(uint64_t queue_index) {
